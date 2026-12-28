@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{
+    Axis, ButtonState, InputEvent, KeyAction, Keycode, MotionAction, MotionEvent, Source,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -39,6 +41,91 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 /// `Option::min`)
 fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
     a.map_or(b, |a_timeout| b.map_or(Some(a_timeout), |b_timeout| Some(a_timeout.min(b_timeout))))
+}
+
+/// What a mouse did so far, to tell its events from a finger's.
+#[derive(Default)]
+struct Mouse {
+    buttons: u32,
+    /// A touchpad's swipe with two fingers arrives from the mouse as a finger
+    /// dragging the screen, without a button.
+    swiping: bool,
+}
+
+impl Mouse {
+    /// The events `motion` stands for, `None` where it is a touch.
+    fn events(
+        &mut self,
+        motion: &MotionEvent<'_>,
+        device_id: event::DeviceId,
+    ) -> Option<(Vec<event::WindowEvent>, InputStatus)> {
+        if motion.source() != Source::Mouse {
+            return None;
+        }
+        let action = motion.action();
+        let held = motion.button_state();
+        if action == MotionAction::Down {
+            self.swiping = held.0 == 0;
+        }
+        if self.swiping {
+            if matches!(action, MotionAction::Up | MotionAction::Cancel) {
+                self.swiping = false;
+            }
+            return None;
+        }
+
+        if action == MotionAction::HoverExit {
+            // A press ends the hovering too, and says so by the button it already holds.
+            let left = (held.0 == 0).then_some(event::WindowEvent::CursorLeft { device_id });
+            return Some((left.into_iter().collect(), InputStatus::Unhandled));
+        }
+
+        let pointer = motion.pointer_at_index(0);
+        let position = PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
+        let mut events = Vec::new();
+        if action != MotionAction::Cancel {
+            events.push(event::WindowEvent::CursorMoved { device_id, position });
+        }
+        for (button, state) in button_changes(ButtonState(self.buttons), held) {
+            events.push(event::WindowEvent::MouseInput { device_id, state, button });
+        }
+        self.buttons = held.0;
+        if action == MotionAction::Scroll {
+            events.push(event::WindowEvent::MouseWheel {
+                device_id,
+                delta: event::MouseScrollDelta::LineDelta(
+                    -pointer.axis_value(Axis::Hscroll),
+                    pointer.axis_value(Axis::Vscroll),
+                ),
+                phase: event::TouchPhase::Moved,
+            });
+        }
+        // Only an event that goes on to the view has Android ask it for the pointer's icon.
+        let status = match action {
+            MotionAction::HoverEnter | MotionAction::HoverMove => InputStatus::Unhandled,
+            _ => InputStatus::Handled,
+        };
+        Some((events, status))
+    }
+}
+
+fn button_changes(
+    before: ButtonState,
+    now: ButtonState,
+) -> impl Iterator<Item = (event::MouseButton, event::ElementState)> {
+    [
+        (before.primary(), now.primary(), event::MouseButton::Left),
+        (before.secondary(), now.secondary(), event::MouseButton::Right),
+        (before.teriary(), now.teriary(), event::MouseButton::Middle),
+        (before.back(), now.back(), event::MouseButton::Back),
+        (before.forward(), now.forward(), event::MouseButton::Forward),
+    ]
+    .into_iter()
+    .filter(|(before, now, _)| before != now)
+    .map(|(_, now, button)| {
+        let state = if now { event::ElementState::Pressed } else { event::ElementState::Released };
+        (button, state)
+    })
 }
 
 struct PeekableReceiver<T> {
@@ -143,6 +230,7 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    mouse: Mouse,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +280,7 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            mouse: Mouse::default(),
         })
     }
 
@@ -376,6 +465,16 @@ impl<T: 'static> EventLoop<T> {
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
+
+                if let Some((events, status)) = self.mouse.events(motion_event, device_id) {
+                    for event in events {
+                        callback(
+                            event::Event::WindowEvent { window_id, event },
+                            self.window_target(),
+                        );
+                    }
+                    return status;
+                }
 
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {

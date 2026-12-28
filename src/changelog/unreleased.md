@@ -39,3 +39,8 @@ The migration guide could reference other migration examples in the current
 changelog entry.
 
 ## Unreleased
+
+### Added
+
+- On Android, report a mouse through `CursorMoved`, `CursorLeft`, `MouseInput` and `MouseWheel`
+  instead of `Touch`, and pass its hovering on to the view, whose pointer icon then applies.
